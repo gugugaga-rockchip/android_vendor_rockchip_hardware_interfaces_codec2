@@ -171,6 +171,7 @@ private:
     // Surface block waiting for the next 10bit frame to be converted into it.
     std::shared_ptr<C2GraphicBlock> mNarrowBlock;
     std::atomic<bool>               mAbortBlockWait{false};
+    std::atomic<bool>               mWaitingForBlock{false};
 
     // Color aspects. These are ISO values and are meant to detect changes
     // in aspects to avoid converting them to C2 values for each frame.

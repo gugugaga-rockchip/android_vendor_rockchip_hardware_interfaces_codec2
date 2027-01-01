@@ -1375,8 +1375,10 @@ void C2RKMpiDec::process(
         mSignalledInputEos = true;
         // wait output eos stream
         Mutex::Autolock autoLock(mEosLock);
-        if (!mOutputEos)
-            mEosCondition.wait(mEosLock);
+        // A flush or stop must get through while the output side is stalled.
+        while (!mOutputEos && !isPendingFlushing()) {
+            mEosCondition.waitRelative(mEosLock, 10 * 1000 * 1000);
+        }
     } else {
         flags = 0;
     }
@@ -1801,8 +1803,10 @@ void C2RKMpiDec::prepareNarrowBlock() {
             }
             break;
         }
+        mWaitingForBlock = true;
         usleep(5 * 1000);
     }
+    mWaitingForBlock = false;
 }
 
 bool C2RKMpiDec::convertToNarrowBlock(
@@ -1884,7 +1888,16 @@ c2_status_t C2RKMpiDec::sendpacket(uint8_t *data, size_t size, uint64_t pts, uin
             break;
         }
 
-        if ((++retry) > kMaxRetryCnt) {
+        // A flush or stop discards this input, and it is only handled once this
+        // thread returns.
+        if (isPendingFlushing()) {
+            break;
+        }
+
+        if (mWaitingForBlock) {
+            // The surface has no free buffer, e.g. the player is paused.
+            retry = 0;
+        } else if ((++retry) > kMaxRetryCnt) {
             ret = C2_CORRUPTED;
             break;
         } else if (retry % 200 == 0) {
@@ -1901,6 +1914,7 @@ c2_status_t C2RKMpiDec::sendpacket(uint8_t *data, size_t size, uint64_t pts, uin
             if (mBufferLock.tryLock() != NO_ERROR) {
                 retry = 0;
             } else {
+                mBufferLock.unlock();
                 c2_warn("try to resend packet, pts %lld", pts);
             }
         }
