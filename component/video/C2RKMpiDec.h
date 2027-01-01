@@ -168,6 +168,8 @@ private:
     std::shared_ptr<C2BlockPool>    mBlockPool;
     // Decoding buffers while outputNeedsNarrowing(), never sent to the surface.
     std::shared_ptr<C2BlockPool>    mDecodeBlockPool;
+    // The pool mBlockPool wraps, which reports C2_BLOCKING instead of waiting.
+    std::shared_ptr<C2BlockPool>    mSurfacePool;
     // Surface block waiting for the next 10bit frame to be converted into it.
     std::shared_ptr<C2GraphicBlock> mNarrowBlock;
     std::atomic<bool>               mAbortBlockWait{false};

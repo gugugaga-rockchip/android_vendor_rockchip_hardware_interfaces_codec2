@@ -798,6 +798,8 @@ void C2RKMpiDec::onRelease() {
         mDecodeBlockPool.reset();
     }
 
+    mSurfacePool.reset();
+
     if (mOutBlock) {
         mOutBlock.reset();
     }
@@ -1786,6 +1788,17 @@ void C2RKMpiDec::prepareNarrowBlock() {
         mNarrowBlock.reset();
     }
 
+    // mBlockPool retries inside fetchGraphicBlock() for as long as it takes, a
+    // wait that could neither be seen by sendpacket() nor be interrupted.
+    if (!mSurfacePool) {
+        c2_status_t err = GetCodec2BlockPool(
+                mBlockPool->getLocalId(), shared_from_this(), &mSurfacePool);
+        if (err != C2_OK) {
+            c2_err("failed to get surface block pool, err %d", err);
+            return;
+        }
+    }
+
     uint64_t usage = RK_GRALLOC_USAGE_SPECIFY_STRIDE;
     {
         IntfImpl::Lock lock = mIntf->lock();
@@ -1794,7 +1807,7 @@ void C2RKMpiDec::prepareNarrowBlock() {
 
     // The surface blocks while all of its buffers are in use, e.g. on pause.
     while (!isPendingFlushing() && !mAbortBlockWait) {
-        c2_status_t err = mBlockPool->fetchGraphicBlock(
+        c2_status_t err = mSurfacePool->fetchGraphicBlock(
                 blockW, blockH, HAL_PIXEL_FORMAT_YCrCb_NV12,
                 C2AndroidMemoryUsage::FromGrallocUsage(usage), &mNarrowBlock);
         if (err != C2_BLOCKING && err != C2_TIMED_OUT) {
