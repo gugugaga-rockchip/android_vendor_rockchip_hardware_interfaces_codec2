@@ -109,7 +109,9 @@ typedef struct {
     uint32_t      cap10bit         : 3;
     uint32_t      grallocVersion   : 4;
     uint32_t      hdrMetaCap       : 1;
-    uint32_t      reserved         : 22;
+    /* GPU cannot sample 10bit decoder output, send 8bit to surfaces */
+    uint32_t      narrow10bit      : 1;
+    uint32_t      reserved         : 21;
 } C2ChipCapInfo;
 
 class C2RKChipCapDef {
@@ -124,6 +126,7 @@ public:
     uint32_t    getHdrMetaCap();
     uint32_t    getScaleMode();
     uint32_t    getGrallocVersion();
+    bool        needsNarrow10bit();
 
     uint32_t getFbcOutputMode(MppCodingType codecId);
     uint32_t getFbcMinStride(uint32_t fbcMode);

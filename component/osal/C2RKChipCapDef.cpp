@@ -93,6 +93,7 @@ static C2ChipCapInfo sChipCapInfos[] = {
         .scaleMode      = 0,
         .cap10bit       = C2_CAP_10BIT_AVC | C2_CAP_10BIT_HEVC,
         .grallocVersion = 4,
+        .narrow10bit    = 1,
         .reserved       = 0,
     },
     {
@@ -293,6 +294,10 @@ uint32_t C2RKChipCapDef::getScaleMode() {
 
 uint32_t C2RKChipCapDef::getGrallocVersion() {
     return mChipCapInfo->grallocVersion;
+}
+
+bool C2RKChipCapDef::needsNarrow10bit() {
+    return mChipCapInfo->narrow10bit;
 }
 
 uint32_t C2RKChipCapDef::getFbcOutputMode(MppCodingType codecId) {

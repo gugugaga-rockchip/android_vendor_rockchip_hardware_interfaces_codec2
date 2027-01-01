@@ -46,6 +46,32 @@ constexpr uint32_t kMaxVideoHeight = 4320;
 
 constexpr size_t kMinInputBufferSize = 2 * 1024 * 1024;
 
+// Color space and range bits the Rockchip display stack reads from the usage.
+static uint64_t getColorSpaceUsage(const C2StreamColorAspectsTuning::output &aspects) {
+    uint64_t usage = 0;
+
+    switch (aspects.primaries) {
+        case C2Color::PRIMARIES_BT601_525:
+            usage |= MALI_GRALLOC_USAGE_YUV_COLOR_SPACE_BT601;
+            break;
+        case C2Color::PRIMARIES_BT709:
+            usage |= MALI_GRALLOC_USAGE_YUV_COLOR_SPACE_BT709;
+            break;
+        default:
+            break;
+    }
+    switch (aspects.range) {
+        case C2Color::RANGE_FULL:
+            usage |= MALI_GRALLOC_USAGE_RANGE_WIDE;
+            break;
+        default:
+            usage |= MALI_GRALLOC_USAGE_RANGE_NARROW;
+            break;
+    }
+
+    return usage;
+}
+
 struct MlvecParams {
     std::shared_ptr<C2DriverVersion::output> driverInfo;
     std::shared_ptr<C2LowLatencyMode::output> lowLatencyMode;
@@ -766,6 +792,12 @@ void C2RKMpiDec::onRelease() {
         mBlockPool.reset();
     }
 
+    mNarrowBlock.reset();
+
+    if (mDecodeBlockPool) {
+        mDecodeBlockPool.reset();
+    }
+
     if (mOutBlock) {
         mOutBlock.reset();
     }
@@ -802,10 +834,13 @@ c2_status_t C2RKMpiDec::onFlush_sm() {
         }
 
         if (mHandler) {
+            mAbortBlockWait = true;
             mHandler->waitAllMsgFlushed();
+            mAbortBlockWait = false;
         }
 
         Mutex::Autolock autoLock(mBufferLock);
+        mNarrowBlock.reset();
         clearOutBuffers();
         mpp_buffer_group_clear(mFrmGrp);
 
@@ -1647,24 +1682,7 @@ c2_status_t C2RKMpiDec::ensureDecoderState() {
                 break;
         }
 
-        switch (colorAspects->primaries) {
-            case C2Color::PRIMARIES_BT601_525:
-                usage |= MALI_GRALLOC_USAGE_YUV_COLOR_SPACE_BT601;
-                break;
-            case C2Color::PRIMARIES_BT709:
-                usage |= MALI_GRALLOC_USAGE_YUV_COLOR_SPACE_BT709;
-                break;
-            default:
-                break;
-        }
-        switch (colorAspects->range) {
-            case C2Color::RANGE_FULL:
-                usage |= MALI_GRALLOC_USAGE_RANGE_WIDE;
-                break;
-            default:
-                usage |= MALI_GRALLOC_USAGE_RANGE_NARROW;
-                break;
-        }
+        usage |= getColorSpaceUsage(*colorAspects);
     }
 
     // only large than gralloc 4 can support int64 usage.
@@ -1706,12 +1724,27 @@ c2_status_t C2RKMpiDec::ensureDecoderState() {
         }
     }
 
+    // The surface only has room for the frames it displays, so buffers that
+    // stay inside the decoder come from a pool of their own.
+    std::shared_ptr<C2BlockPool> decodePool = mBlockPool;
+    if (outputNeedsNarrowing()) {
+        if (!mDecodeBlockPool) {
+            err = GetCodec2BlockPool(C2BlockPool::BASIC_GRAPHIC,
+                                     shared_from_this(), &mDecodeBlockPool);
+            if (err != C2_OK) {
+                c2_err("failed to get decode block pool, err %d", err);
+                return err;
+            }
+        }
+        decodePool = mDecodeBlockPool;
+    }
+
     std::shared_ptr<C2GraphicBlock> outblock;
     uint32_t count = mIntf->mActualOutputDelay->value - getOutBufferCountOwnByMpi();
 
     uint32_t i = 0;
     for (i = 0; i < count; i++) {
-        err = mBlockPool->fetchGraphicBlock(blockW, blockH, format,
+        err = decodePool->fetchGraphicBlock(blockW, blockH, format,
                                             C2AndroidMemoryUsage::FromGrallocUsage(usage),
                                             &outblock);
         if (err != C2_OK) {
@@ -1730,6 +1763,66 @@ c2_status_t C2RKMpiDec::ensureDecoderState() {
              blockW, blockH, usage, format, i, count);
 
     return err;
+}
+
+bool C2RKMpiDec::outputNeedsNarrowing() {
+    return !mBufferMode && !mFbcCfg.mode && !mScaleMode
+            && MPP_FRAME_FMT_IS_YUV_10BIT(mColorFormat)
+            && C2RKChipCapDef::get()->needsNarrow10bit();
+}
+
+/* Wait for the surface block the next 10bit frame gets converted into. */
+void C2RKMpiDec::prepareNarrowBlock() {
+    // finishWork() crops the padding of the aligned block away.
+    uint32_t blockW = C2_ALIGN(mWidth, 64);
+    uint32_t blockH = C2_ALIGN(mHeight, 16);
+
+    if (mNarrowBlock) {
+        if (mNarrowBlock->width() == blockW && mNarrowBlock->height() == blockH) {
+            return;
+        }
+        mNarrowBlock.reset();
+    }
+
+    uint64_t usage = RK_GRALLOC_USAGE_SPECIFY_STRIDE;
+    {
+        IntfImpl::Lock lock = mIntf->lock();
+        usage |= getColorSpaceUsage(*mIntf->getDefaultColorAspects_l());
+    }
+
+    // The surface blocks while all of its buffers are in use, e.g. on pause.
+    while (!isPendingFlushing() && !mAbortBlockWait) {
+        c2_status_t err = mBlockPool->fetchGraphicBlock(
+                blockW, blockH, HAL_PIXEL_FORMAT_YCrCb_NV12,
+                C2AndroidMemoryUsage::FromGrallocUsage(usage), &mNarrowBlock);
+        if (err != C2_BLOCKING && err != C2_TIMED_OUT) {
+            if (err != C2_OK) {
+                c2_err("failed to fetch output block, err %d", err);
+            }
+            break;
+        }
+        usleep(5 * 1000);
+    }
+}
+
+bool C2RKMpiDec::convertToNarrowBlock(
+        MppBuffer src, uint32_t hstride, uint32_t vstride) {
+    uint32_t width, height, format, stride, generation, bqSlot;
+    uint64_t usage, bqId;
+
+    android::_UnwrapNativeCodec2GrallocMetadata(
+            mNarrowBlock->handle(), &width, &height, &format, &usage,
+            &stride, &generation, &bqId, &bqSlot);
+
+    RgaInfo srcInfo, dstInfo;
+
+    // RGA takes the stride of packed 10bit sources in bytes.
+    C2RKRgaDef::SetRgaInfo(&srcInfo, mpp_buffer_get_fd(src),
+                           mWidth, mHeight, hstride, vstride);
+    C2RKRgaDef::SetRgaInfo(&dstInfo, mNarrowBlock->handle()->data[0],
+                           mWidth, mHeight, stride, mNarrowBlock->height());
+
+    return C2RKRgaDef::P10BToNV12(srcInfo, dstInfo);
 }
 
 void C2RKMpiDec::postFrameReady() {
@@ -1824,6 +1917,13 @@ c2_status_t C2RKMpiDec::getoutframe(OutWorkEntry *entry) {
     c2_status_t ret = C2_OK;
     MPP_RET     err = MPP_OK;
     MppFrame  frame = nullptr;
+
+    // Get the output block first, so that no frame is lost while waiting.
+    const bool narrow = outputNeedsNarrowing();
+    std::shared_ptr<C2GraphicBlock> narrowBlock;
+    if (narrow) {
+        prepareNarrowBlock();
+    }
 
     err = mMppMpi->decode_get_frame(mMppCtx, &frame);
     if (err != MPP_OK || frame == nullptr) {
@@ -1956,6 +2056,14 @@ c2_status_t C2RKMpiDec::getoutframe(OutWorkEntry *entry) {
             }
         }
         outBuffer->site = BUFFER_SITE_BY_MPP;
+    } else if (narrow) {
+        // A frame that cannot be converted is dropped, never shown as 10bit.
+        if (mNarrowBlock && convertToNarrowBlock(mppBuffer, hstride, vstride)) {
+            narrowBlock = std::move(mNarrowBlock);
+        } else {
+            flags |= BUFFER_FLAGS_ERROR_FRAME;
+        }
+        outBuffer->site = BUFFER_SITE_BY_MPP;
     } else {
         outBuffer->site = BUFFER_SITE_BY_US;
         // signal buffer occupied by users
@@ -1985,7 +2093,7 @@ c2_status_t C2RKMpiDec::getoutframe(OutWorkEntry *entry) {
     /* show output process fps if neccessary */
     mDump->showDebugFps(DUMP_ROLE_OUTPUT);
 
-    entry->outblock = mBufferMode ? mOutBlock : outBuffer->block;
+    entry->outblock = mBufferMode ? mOutBlock : narrow ? narrowBlock : outBuffer->block;
     entry->timestamp = pts;
 
 cleanUp:

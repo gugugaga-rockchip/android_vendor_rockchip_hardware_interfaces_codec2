@@ -17,6 +17,8 @@
 #ifndef ANDROID_C2_RK_MPI_DEC_H_
 #define ANDROID_C2_RK_MPI_DEC_H_
 
+#include <atomic>
+
 #include "C2RKComponent.h"
 #include "C2RKInterface.h"
 #include "C2RKDump.h"
@@ -164,6 +166,11 @@ private:
 
     std::shared_ptr<C2GraphicBlock> mOutBlock;
     std::shared_ptr<C2BlockPool>    mBlockPool;
+    // Decoding buffers while outputNeedsNarrowing(), never sent to the surface.
+    std::shared_ptr<C2BlockPool>    mDecodeBlockPool;
+    // Surface block waiting for the next 10bit frame to be converted into it.
+    std::shared_ptr<C2GraphicBlock> mNarrowBlock;
+    std::atomic<bool>               mAbortBlockWait{false};
 
     // Color aspects. These are ISO values and are meant to detect changes
     // in aspects to avoid converting them to C2 values for each frame.
@@ -197,6 +204,9 @@ private:
     c2_status_t updateFbcModeIfNeeded();
     c2_status_t commitBufferToMpp(std::shared_ptr<C2GraphicBlock> block);
     c2_status_t ensureDecoderState();
+    bool outputNeedsNarrowing();
+    void prepareNarrowBlock();
+    bool convertToNarrowBlock(MppBuffer src, uint32_t hstride, uint32_t vstride);
     c2_status_t sendpacket(uint8_t *data, size_t size, uint64_t pts, uint32_t flags);
     c2_status_t getoutframe(OutWorkEntry *entry);
 
