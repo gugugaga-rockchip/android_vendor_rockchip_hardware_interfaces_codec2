@@ -174,6 +174,7 @@ private:
     std::shared_ptr<C2GraphicBlock> mNarrowBlock;
     std::atomic<bool>               mAbortBlockWait{false};
     std::atomic<bool>               mWaitingForBlock{false};
+    std::atomic<bool>               mReleasing{false};
 
     // Color aspects. These are ISO values and are meant to detect changes
     // in aspects to avoid converting them to C2 values for each frame.
@@ -208,6 +209,8 @@ private:
     c2_status_t commitBufferToMpp(std::shared_ptr<C2GraphicBlock> block);
     c2_status_t ensureDecoderState();
     bool outputNeedsNarrowing();
+    c2_status_t getBlockPool(
+            C2BlockPool::local_id_t id, std::shared_ptr<C2BlockPool> *pool);
     void prepareNarrowBlock();
     bool convertToNarrowBlock(MppBuffer src, uint32_t hstride, uint32_t vstride);
     c2_status_t sendpacket(uint8_t *data, size_t size, uint64_t pts, uint32_t flags);

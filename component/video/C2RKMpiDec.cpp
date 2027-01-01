@@ -784,6 +784,12 @@ void C2RKMpiDec::onRelease() {
     if (!mStarted)
         return;
 
+    // Keep the output thread away from everything torn down below.
+    mReleasing = true;
+    if (mHandler) {
+        mHandler->waitAllMsgFlushed();
+    }
+
     if (!mFlushed) {
         onFlush_sm();
     }
@@ -822,6 +828,7 @@ void C2RKMpiDec::onRelease() {
     stopAndReleaseLooper();
 
     mStarted = false;
+    mReleasing = false;
 }
 
 c2_status_t C2RKMpiDec::onFlush_sm() {
@@ -1733,8 +1740,7 @@ c2_status_t C2RKMpiDec::ensureDecoderState() {
     std::shared_ptr<C2BlockPool> decodePool = mBlockPool;
     if (outputNeedsNarrowing()) {
         if (!mDecodeBlockPool) {
-            err = GetCodec2BlockPool(C2BlockPool::BASIC_GRAPHIC,
-                                     shared_from_this(), &mDecodeBlockPool);
+            err = getBlockPool(C2BlockPool::BASIC_GRAPHIC, &mDecodeBlockPool);
             if (err != C2_OK) {
                 c2_err("failed to get decode block pool, err %d", err);
                 return err;
@@ -1775,6 +1781,13 @@ bool C2RKMpiDec::outputNeedsNarrowing() {
             && C2RKChipCapDef::get()->needsNarrow10bit();
 }
 
+c2_status_t C2RKMpiDec::getBlockPool(
+        C2BlockPool::local_id_t id, std::shared_ptr<C2BlockPool> *pool) {
+    // Empty once the destructor has started, see C2RKComponent::finish().
+    std::shared_ptr<C2Component> self = weak_from_this().lock();
+    return self ? GetCodec2BlockPool(id, self, pool) : C2_BAD_STATE;
+}
+
 /* Wait for the surface block the next 10bit frame gets converted into. */
 void C2RKMpiDec::prepareNarrowBlock() {
     // finishWork() crops the padding of the aligned block away.
@@ -1791,8 +1804,7 @@ void C2RKMpiDec::prepareNarrowBlock() {
     // mBlockPool retries inside fetchGraphicBlock() for as long as it takes, a
     // wait that could neither be seen by sendpacket() nor be interrupted.
     if (!mSurfacePool) {
-        c2_status_t err = GetCodec2BlockPool(
-                mBlockPool->getLocalId(), shared_from_this(), &mSurfacePool);
+        c2_status_t err = getBlockPool(mBlockPool->getLocalId(), &mSurfacePool);
         if (err != C2_OK) {
             c2_err("failed to get surface block pool, err %d", err);
             return;
@@ -1806,7 +1818,7 @@ void C2RKMpiDec::prepareNarrowBlock() {
     }
 
     // The surface blocks while all of its buffers are in use, e.g. on pause.
-    while (!isPendingFlushing() && !mAbortBlockWait) {
+    while (!isPendingFlushing() && !mAbortBlockWait && !mReleasing) {
         c2_status_t err = mSurfacePool->fetchGraphicBlock(
                 blockW, blockH, HAL_PIXEL_FORMAT_YCrCb_NV12,
                 C2AndroidMemoryUsage::FromGrallocUsage(usage), &mNarrowBlock);
@@ -1852,6 +1864,10 @@ c2_status_t C2RKMpiDec::onFrameReady() {
     c2_status_t err = C2_OK;
 
 outframe:
+    if (mReleasing) {
+        return err;
+    }
+
     OutWorkEntry entry;
     memset(&entry, 0, sizeof(entry));
 

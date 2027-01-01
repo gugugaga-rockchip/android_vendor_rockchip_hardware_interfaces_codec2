@@ -451,8 +451,14 @@ void C2RKComponent::finish(
     }
 
     fillWork(work);
+    // Decoders finish work on a thread of their own, which can still be running
+    // when the destructor starts. shared_from_this() would abort there.
+    std::shared_ptr<C2RKComponent> self = weak_from_this().lock();
+    if (!self) {
+        return;
+    }
     std::shared_ptr<C2Component::Listener> listener = mExecState.lock()->mListener;
-    listener->onWorkDone_nb(shared_from_this(), vec(work));
+    listener->onWorkDone_nb(self, vec(work));
     c2_trace("returning pending work");
 }
 
